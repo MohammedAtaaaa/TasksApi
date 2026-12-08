@@ -1,32 +1,69 @@
-using System.Collections.Concurrent;
+using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
-builder.Services.AddSingleton<TaskStore>();
+
+builder.Services.AddDbContext<TaskDbContext>(options =>
+    options.UseSqlite(builder.Configuration.GetConnectionString("Tasks") ?? "Data Source=tasks.db"));
 
 var app = builder.Build();
 
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<TaskDbContext>();
+    db.Database.EnsureCreated();
+}
+
 app.MapGet("/", () => Results.Ok(new { service = "TasksApi", status = "ok" }));
 
-app.MapGet("/tasks", (TaskStore store) => Results.Ok(store.GetAll()));
+app.MapGet("/tasks", async (TaskDbContext db) =>
+    Results.Ok(await db.Tasks.AsNoTracking().OrderBy(t => t.Id).ToListAsync()));
 
-app.MapGet("/tasks/{id:int}", (int id, TaskStore store) =>
-    store.Get(id) is { } task ? Results.Ok(task) : Results.NotFound());
+app.MapGet("/tasks/{id:int}", async (int id, TaskDbContext db) =>
+    await db.Tasks.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id) is { } task
+        ? Results.Ok(task)
+        : Results.NotFound());
 
-app.MapPost("/tasks", (CreateTaskRequest request, TaskStore store) =>
+app.MapPost("/tasks", async (CreateTaskRequest request, TaskDbContext db) =>
 {
     var errors = Validate(request);
     if (errors.Count > 0)
         return Results.ValidationProblem(errors);
 
-    var task = store.Add(request.Title!.Trim());
+    var task = new TaskItem
+    {
+        Title = request.Title!.Trim(),
+        CreatedAt = DateTimeOffset.UtcNow
+    };
+
+    db.Tasks.Add(task);
+    await db.SaveChangesAsync();
+
     return Results.Created($"/tasks/{task.Id}", task);
 });
 
-app.MapPost("/tasks/{id:int}/complete", (int id, TaskStore store) =>
-    store.Complete(id) is { } task ? Results.Ok(task) : Results.NotFound());
+app.MapPost("/tasks/{id:int}/complete", async (int id, TaskDbContext db) =>
+{
+    var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id);
+    if (task is null)
+        return Results.NotFound();
 
-app.MapDelete("/tasks/{id:int}", (int id, TaskStore store) =>
-    store.Remove(id) ? Results.NoContent() : Results.NotFound());
+    task.IsDone = true;
+    await db.SaveChangesAsync();
+
+    return Results.Ok(task);
+});
+
+app.MapDelete("/tasks/{id:int}", async (int id, TaskDbContext db) =>
+{
+    var task = await db.Tasks.FirstOrDefaultAsync(t => t.Id == id);
+    if (task is null)
+        return Results.NotFound();
+
+    db.Tasks.Remove(task);
+    await db.SaveChangesAsync();
+
+    return Results.NoContent();
+});
 
 app.Run();
 
@@ -42,60 +79,21 @@ static Dictionary<string, string[]> Validate(CreateTaskRequest request)
     return errors;
 }
 
-public record TaskItem(int Id, string Title, bool IsDone, DateTimeOffset CreatedAt);
+public class TaskItem
+{
+    public int Id { get; set; }
+    public string Title { get; set; } = string.Empty;
+    public bool IsDone { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+}
 
 public record CreateTaskRequest(string? Title);
 
-public sealed class TaskStore
+public class TaskDbContext : DbContext
 {
-    private readonly Dictionary<int, TaskItem> _tasks = new();
-    private readonly object _gate = new();
-    private int _nextId = 1;
-
-    public IReadOnlyCollection<TaskItem> GetAll()
+    public TaskDbContext(DbContextOptions<TaskDbContext> options) : base(options)
     {
-        lock (_gate)
-        {
-            return _tasks.Values.OrderBy(t => t.Id).ToArray();
-        }
     }
 
-    public TaskItem? Get(int id)
-    {
-        lock (_gate)
-        {
-            return _tasks.GetValueOrDefault(id);
-        }
-    }
-
-    public TaskItem Add(string title)
-    {
-        lock (_gate)
-        {
-            var task = new TaskItem(_nextId++, title, false, DateTimeOffset.UtcNow);
-            _tasks[task.Id] = task;
-            return task;
-        }
-    }
-
-    public TaskItem? Complete(int id)
-    {
-        lock (_gate)
-        {
-            if (!_tasks.TryGetValue(id, out var existing))
-                return null;
-
-            var updated = existing with { IsDone = true };
-            _tasks[id] = updated;
-            return updated;
-        }
-    }
-
-    public bool Remove(int id)
-    {
-        lock (_gate)
-        {
-            return _tasks.Remove(id);
-        }
-    }
+    public DbSet<TaskItem> Tasks => Set<TaskItem>();
 }
